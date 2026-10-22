@@ -391,7 +391,7 @@ function useExpenseFormLogic(
       // 🔥 L4 FIX: pass the wall-clock string straight through. no more
       // new Date(...).toISOString() round-trip that silently shifts to UTC.
       expenseDate: expenseDate,
-      createdAt: initialExpense?.createdAt || getCurrentLocalISO(),
+      createdAt: initialExpense?.createdAt || new Date().toISOString(),
       category,
     });
   };

@@ -1,4 +1,11 @@
-import { Trip, Transaction, Expense } from "./types";
+import { Trip, Transaction, Expense, Payment } from "./types";
+import { isZeroDecimalCurrency } from "./format";
+
+// leftovers smaller than the currency can show are rounding noise: a third of
+// Rp1,000 or a payment typed as the rounded figure leaves a fraction behind
+// that would otherwise surface as a "pays Rp0" row.
+const dustFor = (trip: Trip) =>
+  isZeroDecimalCurrency(trip.currency) ? 0.5 : 0.01;
 
 const getProportionalPayerCredit = (
   paidBy: Record<string, number>,
@@ -33,21 +40,8 @@ const computeExpenseBalances = (
     adjust(memberId, -amount);
   });
 
-  // step 3: apply settled shares with proportional payer credit
-  Object.entries(expense.settledShares || {}).forEach(([memberId, isSettled]) => {
-    if (!isSettled) return;
-    const debtAmount = expense.owedBy?.[memberId];
-    if (!debtAmount || debtAmount <= 0) return;
-
-    // the debtor effectively paid their share to the payer(s)
-    adjust(memberId, debtAmount);
-
-    // distribute that payment across payers proportionally
-    const credits = getProportionalPayerCredit(expense.paidBy || {}, debtAmount);
-    Object.entries(credits).forEach(([payerId, creditAmount]) => {
-      adjust(payerId, -creditAmount);
-    });
-  });
+  // settled shares used to be applied here; 3.5 moved them to
+  // trip.payments (see applyPayments), so a bill only knows its own split.
 
   return balances;
 };
@@ -203,8 +197,39 @@ export const getMemberLedger = (
   return ledger;
 };
 
+// 3.5: a recorded payment moves balances like a tiny bill — the payer is
+// credited, the receiver debited. bills added or edited afterwards simply
+// shift the balances again, so who-pays-who shows only what's still owed
+// (or a refund, when a bill shrank after someone already paid for it).
+const applyPayments = (
+  balances: Record<string, number>,
+  payments: Payment[] = [],
+) => {
+  payments.forEach((p) => {
+    if (balances[p.from] !== undefined) balances[p.from] += p.amount;
+    if (balances[p.to] !== undefined) balances[p.to] -= p.amount;
+  });
+};
+
+// what `memberId` has paid toward their share of one bill (payments tagged
+// with that bill). compared against the share as it stands now, so editing
+// the bill after marking shows "x left" or "overpaid" instead of going stale.
+export function getSharePaid(
+  trip: Trip,
+  expenseId: string,
+  memberId: string,
+): number {
+  return (trip.payments || [])
+    .filter((p) => p.expenseId === expenseId && p.from === memberId)
+    .reduce((sum, p) => sum + p.amount, 0);
+}
+
 export function calculateSettlements(trip: Trip): Transaction[] {
-  if (!trip || trip.members.length === 0 || trip.expenses.length === 0) {
+  if (
+    !trip ||
+    trip.members.length === 0 ||
+    (trip.expenses.length === 0 && !trip.payments?.length)
+  ) {
     return [];
   }
 
@@ -222,18 +247,20 @@ export function calculateSettlements(trip: Trip): Transaction[] {
       }
     });
   });
+  applyPayments(balances, trip.payments);
+  const dust = dustFor(trip);
 
   // step 2: greedy debt-minimizing match
   // (largest debtor pays largest creditor first, which yields a near-optimal
   // transaction count in practice without the NP-hard exact solver)
   const debtors = trip.members
     .map((m) => ({ member: m, balance: balances[m.id] }))
-    .filter((m) => m.balance < -0.01)
+    .filter((m) => m.balance < -dust)
     .sort((a, b) => a.balance - b.balance);
 
   const creditors = trip.members
     .map((m) => ({ member: m, balance: balances[m.id] }))
-    .filter((m) => m.balance > 0.01)
+    .filter((m) => m.balance > dust)
     .sort((a, b) => b.balance - a.balance);
 
   const transactions: Transaction[] = [];
@@ -254,19 +281,19 @@ export function calculateSettlements(trip: Trip): Transaction[] {
     debtor.balance += transferAmount;
     creditor.balance -= transferAmount;
 
-    if (Math.abs(debtor.balance) < 0.01) d++;
-    if (creditor.balance < 0.01) c++;
+    if (Math.abs(debtor.balance) < dust) d++;
+    if (creditor.balance < dust) c++;
   }
 
-  return transactions;
+  return transactions.filter((t) => t.amount >= dust);
 }
 
-// the "before simplifying" view (3.2): every unpaid share, totalled per
-// debtor → payer pair, with no netting across people. a multi-payer bill
-// splits each debtor's share across payers by how much each fronted (same
-// proportional rule as settled-share crediting above). settled shares are
-// already paid, so they drop out — which keeps these raw debts' per-person
-// net identical to the balances calculateSettlements simplifies.
+// the "before simplifying" view (3.2): every share, totalled per debtor →
+// payer pair, with no netting across people. a multi-payer bill splits each
+// debtor's share across payers by how much each fronted. recorded payments
+// (3.5) then pay down their own pair — and an overpaid pair flips into a
+// refund the other way — which keeps these raw debts' per-person net
+// identical to the balances calculateSettlements simplifies.
 export interface RawDebt extends Transaction {
   billCount: number;
 }
@@ -284,7 +311,7 @@ export function calculateRawDebts(trip: Trip): RawDebt[] {
     if (totalPaid <= 0) return;
 
     Object.entries(exp.owedBy || {}).forEach(([debtorId, owed]) => {
-      if (!owed || owed <= 0 || exp.settledShares?.[debtorId]) return;
+      if (!owed || owed <= 0) return;
       const from = memberById.get(debtorId);
       if (!from) return;
 
@@ -305,7 +332,27 @@ export function calculateRawDebts(trip: Trip): RawDebt[] {
     });
   });
 
+  const dust = dustFor(trip);
+  (trip.payments || []).forEach((p) => {
+    const from = memberById.get(p.from);
+    const to = memberById.get(p.to);
+    if (!from || !to) return;
+    const pair = pairs.get(`${p.from}>${p.to}`);
+    let left = p.amount;
+    if (pair) {
+      const used = Math.min(pair.amount, left);
+      pair.amount -= used;
+      left -= used;
+    }
+    if (left < dust) return;
+    // paid more than this pair owed: the rest comes back as a refund
+    const key = `${p.to}>${p.from}`;
+    const back = pairs.get(key);
+    if (back) back.amount += left;
+    else pairs.set(key, { from: to, to: from, amount: left, billCount: 0 });
+  });
+
   return Array.from(pairs.values())
-    .filter((p) => p.amount >= 0.01)
+    .filter((p) => p.amount >= dust)
     .sort((a, b) => b.amount - a.amount);
 }

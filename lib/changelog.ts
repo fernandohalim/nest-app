@@ -2,6 +2,22 @@ import { Release } from "./types";
 
 export const releases: Release[] = [
   {
+    version: "3.5",
+    date: "oct 22, 2026",
+    title: "paid is paid 💸",
+    badge: "feature",
+    badgeColor: "bg-fuchsia-100 text-fuchsia-700 border-fuchsia-200",
+    features: [
+      "added mark paid to who pays who — it works like a checklist: one tap ticks a transfer off and it drops into a 'paid ✓' list right below, with undo. paid only part? tap 'paid a different amount?'.",
+      "added a progress bar to who pays who once anyone's paid — how much has been paid back and how much is left to go.",
+      "refined marking paid to remember how much was actually paid. add a bill after someone paid and their row says '1 new bill since' with just the difference; shrink or delete a bill they already paid for and it shows up as a refund.",
+      "refined a bill's 'mark paid' to keep up with edits — if the bill goes up after someone's marked paid, their share shows what's left and a 'pay rest' button; if it goes down, it shows they overpaid. marking a bill paid ticks it off in who pays who too.",
+      "refined deleting a bill someone already paid for to warn you first, since that payment stays and comes back as money owed back.",
+      "refined verify my tab and the ledger to count payments — 'paid upfront' is now 'paid so far'.",
+      "fixed bills added by hand saving the moment they were added in the wrong time zone.",
+    ],
+  },
+  {
     version: "3.4.2",
     date: "oct 15, 2026",
     title: "flip through 📖",

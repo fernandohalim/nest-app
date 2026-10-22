@@ -249,7 +249,7 @@ export default function SettlementModal({
                         <div className="bg-emerald-50/50 border border-emerald-100 rounded-3xl p-4 flex flex-col gap-3 shadow-sm">
                           <div className="flex justify-between items-center border-b-2 border-dashed border-emerald-200/60 pb-2">
                             <span className="text-[10px] font-black text-emerald-500 uppercase tracking-widest">
-                              💳 paid upfront
+                              💳 paid so far
                             </span>
                             <span className="font-black text-emerald-600">
                               {currencySymbol}
@@ -260,7 +260,7 @@ export default function SettlementModal({
                             {!details.paidItems ||
                             details.paidItems.length === 0 ? (
                               <span className="text-xs text-emerald-400 font-bold">
-                                didn&apos;t pay anything upfront! 😅
+                                hasn&apos;t paid anything yet! 😅
                               </span>
                             ) : (
                               details.paidItems?.map((paid, idx) => (
@@ -296,7 +296,7 @@ export default function SettlementModal({
                       </div>
                       <div className="flex justify-between items-center mb-4">
                         <span className="text-[10px] font-black text-stone-400 uppercase tracking-widest">
-                          paid upfront
+                          paid so far
                         </span>
                         <span className="font-black text-emerald-500">
                           {currencySymbol}
@@ -343,7 +343,7 @@ export default function SettlementModal({
                       )}
 
                       {myPayments.map((payment, idx) => {
-                        const proofText = `yo! for the trip tab, i consumed ${currencySymbol}${formatMoney(details.totalOwed, currencyCode)}, but only paid ${currencySymbol}${formatMoney(details.totalPaid, currencyCode)} upfront. so i owe you ${currencySymbol}${formatMoney(payment.amount, currencyCode)}! 💸`;
+                        const proofText = `yo! for the trip tab, i consumed ${currencySymbol}${formatMoney(details.totalOwed, currencyCode)}, but only paid ${currencySymbol}${formatMoney(details.totalPaid, currencyCode)} so far. so i owe you ${currencySymbol}${formatMoney(payment.amount, currencyCode)}! 💸`;
                         return (
                           <div
                             key={`pay-${idx}`}
@@ -368,7 +368,7 @@ export default function SettlementModal({
                       })}
 
                       {myReceives.map((receive, idx) => {
-                        const proofText = `hey ${receive.from.name}! your total share for the trip was ${currencySymbol}${formatMoney(memberDetails[receive.from.id]?.totalOwed || 0, currencyCode)}, but you only paid ${currencySymbol}${formatMoney(memberDetails[receive.from.id]?.totalPaid || 0, currencyCode)} upfront. nest grouped the math, so you just need to venmo me ${currencySymbol}${formatMoney(receive.amount, currencyCode)}! 💸`;
+                        const proofText = `hey ${receive.from.name}! your total share for the trip was ${currencySymbol}${formatMoney(memberDetails[receive.from.id]?.totalOwed || 0, currencyCode)}, but you only paid ${currencySymbol}${formatMoney(memberDetails[receive.from.id]?.totalPaid || 0, currencyCode)} so far. nest grouped the math, so you just need to venmo me ${currencySymbol}${formatMoney(receive.amount, currencyCode)}! 💸`;
                         return (
                           <div
                             key={`receive-${idx}`}

@@ -6,7 +6,11 @@ import { useTripStore } from "@/store/useTripStore";
 import { useAlertStore } from "@/store/useAlertStore";
 import { v4 as uuidv4 } from "uuid";
 import ExpenseForm from "@/components/expense-form";
-import { calculateRawDebts, calculateSettlements } from "@/lib/settlements";
+import {
+  calculateRawDebts,
+  calculateSettlements,
+  getSharePaid,
+} from "@/lib/settlements";
 import {
   getEqualSplitWeights,
   getTotalWeight,
@@ -23,8 +27,11 @@ import LoadingState from "@/components/loading-state";
 import ScanningOverlay, { ScanStage } from "@/components/scanning-overlay";
 import {
   formatMoney,
+  formatNumberInput,
   getCurrencySymbol,
+  isAmountEqual,
   isZeroDecimalCurrency,
+  parseFormattedNumber,
 } from "@/lib/format";
 import { formatDisplayDateTime, timeAgo } from "@/lib/datetime";
 import { getRetention, RETENTION_RULE } from "@/lib/retention";
@@ -80,7 +87,10 @@ export default function TripDetail() {
   const addExpense = useTripStore((s) => s.addExpense);
   const updateExpense = useTripStore((s) => s.updateExpense);
   const deleteExpense = useTripStore((s) => s.deleteExpense);
-  const toggleExpenseSettled = useTripStore((s) => s.toggleExpenseSettled);
+  const markSharePaid = useTripStore((s) => s.markSharePaid);
+  const unmarkSharePaid = useTripStore((s) => s.unmarkSharePaid);
+  const recordPayment = useTripStore((s) => s.recordPayment);
+  const deletePayment = useTripStore((s) => s.deletePayment);
   const fetchTrip = useTripStore((s) => s.fetchTrip);
   const subscribeToTrip = useTripStore((s) => s.subscribeToTrip);
   const toggleCollaborative = useTripStore((s) => s.toggleCollaborative);
@@ -393,8 +403,19 @@ export default function TripDetail() {
 
   // 🔥 U5 follow-through: severity is explicit, not inferred from title.
   const handleDeleteExpense = (expenseId: string) => {
+    // payments marked against this bill really happened, so they stay — say
+    // so up front, since they'll come back as money owed back
+    const billPayments = (trip?.payments ?? []).filter(
+      (p) => p.expenseId === expenseId,
+    );
+    const nameOf = (id: string) =>
+      trip?.members.find((m) => m.id === id)?.name || "someone";
+    const paidNote =
+      billPayments.length > 0
+        ? ` ${Array.from(new Set(billPayments.map((p) => nameOf(p.from)))).join(" & ")} already paid for this one — that payment stays, so it'll show up in who pays who as money owed back.`
+        : "";
     showConfirm(
-      "delete this expense permanently? it will recalculate everything.",
+      `delete this expense permanently? it will recalculate everything.${paidNote}`,
       () => {
         deleteExpense(tripId, expenseId);
         setExpandedExpenseId(null);
@@ -520,7 +541,9 @@ export default function TripDetail() {
 
   // 3.2 before/after toggle: the outgoing rows fold away first ("out"), then
   // the other view staggers in while the payment counter ticks to its count.
-  const [settleView, setSettleView] = useState<"before" | "after">("after");
+  const [pickedSettleView, setSettleView] = useState<"before" | "after">(
+    "after",
+  );
   const [settlePhase, setSettlePhase] = useState<"idle" | "out">("idle");
   const switchSettleView = (next: "before" | "after") => {
     if (next === settleView || settlePhase === "out") return;
@@ -533,6 +556,80 @@ export default function TripDetail() {
       setSettleView(next);
       setSettlePhase("idle");
     }, 240);
+  };
+
+  // 3.5 mark paid on a who-pays-who row: opens an inline amount (prefilled
+  // with the full transfer, editable for a partial payment)
+  const [payingKey, setPayingKey] = useState<string | null>(null);
+  const [payAmount, setPayAmount] = useState("");
+  const payments = useMemo(
+    () =>
+      [...(trip?.payments ?? [])].sort(
+        (a, b) => new Date(b.paidAt).getTime() - new Date(a.paidAt).getTime(),
+      ),
+    [trip?.payments],
+  );
+  const paymentsTotal = payments.reduce((sum, p) => sum + p.amount, 0);
+  // once anyone has paid, the per-bill "before" view stops adding up (it
+  // can't net a payment made to someone else), so it's simplified-only
+  const settleView = payments.length > 0 ? "after" : pickedSettleView;
+  const freshPaymentIds = useFreshKeys(
+    payments.map((p) => p.id),
+    Boolean(trip),
+  );
+  // how far someone who still owes has got: what they've paid (net of
+  // anything paid back to them) out of what the bills say they owe overall.
+  // the who-pays-who amounts are "total − paid so far".
+  // trip-wide progress for the bar: paid back vs still to go
+  const outstandingTotal = settlements.reduce((sum, s) => sum + s.amount, 0);
+  const settledPct =
+    paymentsTotal + outstandingTotal > 0
+      ? Math.round((paymentsTotal / (paymentsTotal + outstandingTotal)) * 100)
+      : 0;
+  const debtProgress = (memberId: string) => {
+    const paidSoFar = payments.reduce(
+      (sum, p) =>
+        sum +
+        (p.from === memberId ? p.amount : 0) -
+        (p.to === memberId ? p.amount : 0),
+      0,
+    );
+    const left = settlements
+      .filter((s) => s.from.id === memberId)
+      .reduce((sum, s) => sum + s.amount, 0);
+    // bills they share in that were added after their last payment — the
+    // usual reason someone who already paid shows up owing again
+    const lastPaidAt = payments.find((p) => p.from === memberId)?.paidAt;
+    const billsSince = lastPaidAt
+      ? (trip?.expenses ?? []).filter(
+          (e) =>
+            new Date(e.createdAt).getTime() >
+              new Date(lastPaidAt).getTime() &&
+            (e.owedBy[memberId] || 0) > 0 &&
+            !e.paidBy[memberId],
+        ).length
+      : 0;
+    return { paidSoFar, total: left + paidSoFar, billsSince };
+  };
+  const openPay = (key: string, amount: number) => {
+    setPayingKey(key);
+    setPayAmount(
+      formatNumberInput(
+        isZeroDecimalCurrency(currencyCode)
+          ? Math.round(amount)
+          : Math.round(amount * 100) / 100,
+      ),
+    );
+  };
+  const confirmPay = (fromId: string, toId: string, suggested: number) => {
+    const typed = parseFormattedNumber(payAmount);
+    // the box shows the transfer rounded for display; confirming it unchanged
+    // records the exact figure so no fraction is left owing either way
+    const amount = isAmountEqual(typed, suggested, currencyCode)
+      ? suggested
+      : typed;
+    if (amount > 0) recordPayment(tripId, { from: fromId, to: toId, amount });
+    setPayingKey(null);
   };
 
   const settleTarget =
@@ -644,6 +741,7 @@ export default function TripDetail() {
         owedItems: [],
       };
     });
+    const billContext = new Map<string, Omit<RichPaidItem, "title" | "amount">>();
 
     trip.expenses.forEach((exp) => {
       const payerCount = Object.keys(exp.paidBy || {}).length;
@@ -676,7 +774,8 @@ export default function TripDetail() {
         if (!result[id] || amt <= 0) return;
 
         result[id].totalOwed += amt;
-        const isSettled = exp.settledShares?.[id] || false;
+        const isSettled =
+          !exp.paidBy?.[id] && getSharePaid(trip, exp.id, id) >= amt - 0.5;
 
         const itemRows: LedgerItemRow[] = [];
         const callouts: LedgerCallout[] = [];
@@ -770,47 +869,59 @@ export default function TripDetail() {
           memberCount,
         });
 
-        if (isSettled) {
-          result[id].totalPaid += amt;
-          result[id].paidItems.push({
-            title: `✓ settled ${exp.title}`,
-            amount: amt,
-            expenseDate: exp.expenseDate,
-            totalExpense: exp.totalAmount,
-            payerCount,
-            isSettledCredit: true,
-            originalTitle: exp.title,
-            itemRows,
-            callouts,
-            paidByList,
-            splitType: exp.splitType,
-            baseAmount,
-            memberCount,
-            weightShare,
-          });
-
-          const totalPaidBy = Object.values(exp.paidBy || {}).reduce(
-            (s, v) => s + v,
-            0,
-          );
-          if (totalPaidBy > 0) {
-            Object.entries(exp.paidBy || {}).forEach(([payerId, payerAmt]) => {
-              if (!result[payerId]) return;
-              const share = (payerAmt / totalPaidBy) * amt;
-              if (share <= 0) return;
-              result[payerId].totalPaid -= share;
-              result[payerId].paidItems.push({
-                title: `received from ${getMemberName(id)} for ${exp.title}`,
-                amount: -share,
-                isNegative: true,
-                expenseDate: exp.expenseDate,
-                totalExpense: exp.totalAmount,
-                fromName: getMemberName(id),
-              });
-            });
-          }
-        }
+        // the receipt behind this share, for a payment tagged with this bill
+        billContext.set(`${exp.id}:${id}`, {
+          expenseDate: exp.expenseDate,
+          totalExpense: exp.totalAmount,
+          payerCount,
+          originalTitle: exp.title,
+          itemRows,
+          callouts,
+          paidByList,
+          splitType: exp.splitType,
+          baseAmount,
+          memberCount,
+          weightShare,
+        });
       });
+    });
+
+    // 3.5: recorded payments. the payer gets credit (as if they'd fronted
+    // that much), the receiver has it taken back off what they fronted.
+    (trip.payments || []).forEach((p) => {
+      const ctx = p.expenseId
+        ? billContext.get(`${p.expenseId}:${p.from}`)
+        : undefined;
+      if (result[p.from]) {
+        result[p.from].totalPaid += p.amount;
+        result[p.from].paidItems.push(
+          ctx
+            ? {
+                ...ctx,
+                title: `✓ settled ${ctx.originalTitle}`,
+                amount: p.amount,
+                isSettledCredit: true,
+              }
+            : {
+                title: `✓ paid ${getMemberName(p.to)}`,
+                amount: p.amount,
+                expenseDate: p.paidAt,
+              },
+        );
+      }
+      if (result[p.to]) {
+        result[p.to].totalPaid -= p.amount;
+        result[p.to].paidItems.push({
+          title: ctx
+            ? `received from ${getMemberName(p.from)} for ${ctx.originalTitle}`
+            : `received from ${getMemberName(p.from)}`,
+          amount: -p.amount,
+          isNegative: true,
+          expenseDate: ctx?.expenseDate ?? p.paidAt,
+          totalExpense: ctx?.totalExpense,
+          fromName: getMemberName(p.from),
+        });
+      }
     });
 
     return result;
@@ -1409,7 +1520,9 @@ export default function TripDetail() {
                         .filter(([id, amt]) => amt > 0 && !exp.paidBy[id])
                         .map(([id]) => id);
                       const settledCount = debtorIds.filter(
-                        (id) => exp.settledShares?.[id],
+                        (id) =>
+                          getSharePaid(trip, exp.id, id) >=
+                          exp.owedBy[id] - 0.5,
                       ).length;
                       const allSettled =
                         debtorIds.length > 0 &&
@@ -1639,6 +1752,13 @@ export default function TripDetail() {
                           <span className="text-[10px] font-black text-stone-400 uppercase tracking-widest px-1">
                             who owes what
                           </span>
+                          {canEdit && !isMultiPayer && (
+                            <p className="text-[11px] font-bold text-stone-400 px-1 -mt-1">
+                              someone paid {getMemberName(payersEntries[0]?.[0])}{" "}
+                              back for this bill? mark them paid — it&apos;s
+                              ticked off in who pays who too.
+                            </p>
+                          )}
                           <div className="bg-white rounded-2xl border border-stone-100 shadow-sm divide-y divide-stone-100 overflow-hidden">
                           {Object.entries(exp.owedBy).map(
                             ([memberId, amount]) => {
@@ -1649,8 +1769,17 @@ export default function TripDetail() {
                                 !isPayer &&
                                 canEdit &&
                                 !isMultiPayer;
+                              // 3.5: paid vs the share as it stands now, so
+                              // an edit after marking shows what's left
+                              const sharePaid = isPayer
+                                ? 0
+                                : getSharePaid(trip, exp.id, memberId);
+                              const shareLeft = amount - sharePaid;
                               const isSettled =
-                                exp.settledShares?.[memberId] || false;
+                                sharePaid > 0 && shareLeft < 0.5;
+                              const isPartial =
+                                sharePaid > 0 && shareLeft >= 0.5;
+                              const overpaid = -shareLeft;
                               const extra = exp.adjustments?.[memberId];
 
                               const memberBaseSum =
@@ -1703,20 +1832,34 @@ export default function TripDetail() {
                                         <button
                                           onClick={(e) => {
                                             e.stopPropagation();
-                                            toggleExpenseSettled(
-                                              tripId,
-                                              exp.id,
-                                              memberId,
-                                            );
+                                            if (isSettled) {
+                                              unmarkSharePaid(
+                                                tripId,
+                                                exp.id,
+                                                memberId,
+                                              );
+                                            } else {
+                                              markSharePaid(
+                                                tripId,
+                                                exp.id,
+                                                memberId,
+                                              );
+                                            }
                                           }}
                                           aria-label={
                                             isSettled
                                               ? `mark ${getMemberName(memberId)} unpaid`
-                                              : `mark ${getMemberName(memberId)} paid`
+                                              : isPartial
+                                                ? `mark the rest of ${getMemberName(memberId)}'s share paid`
+                                                : `mark ${getMemberName(memberId)} paid`
                                           }
-                                          className={`text-[11px] font-bold px-3 py-1.5 rounded-lg transition-colors ${isSettled ? "bg-emerald-50 text-emerald-600 hover:bg-rose-50 hover:text-rose-600" : "bg-stone-100 text-stone-600 hover:bg-emerald-100 hover:text-emerald-700"}`}
+                                          className={`text-[11px] font-bold px-3 py-1.5 rounded-lg transition-colors ${isSettled ? "bg-emerald-50 text-emerald-600 hover:bg-rose-50 hover:text-rose-600" : isPartial ? "bg-amber-50 text-amber-700 hover:bg-emerald-100 hover:text-emerald-700" : "bg-stone-100 text-stone-600 hover:bg-emerald-100 hover:text-emerald-700"}`}
                                         >
-                                          {isSettled ? "paid ✓" : "mark paid"}
+                                          {isSettled
+                                            ? "paid ✓"
+                                            : isPartial
+                                              ? "pay rest"
+                                              : "mark paid"}
                                         </button>
                                       ) : (
                                         isSettled && (
@@ -1732,6 +1875,19 @@ export default function TripDetail() {
                                           {currencySymbol}
                                           {formatMoney(amount, currencyCode)}
                                         </span>
+                                        {isPartial && (
+                                          <span className="text-[10px] font-black text-amber-600 tabular-nums mt-1 whitespace-nowrap">
+                                            {currencySymbol}
+                                            {formatMoney(shareLeft, currencyCode)}{" "}
+                                            left
+                                          </span>
+                                        )}
+                                        {isSettled && overpaid >= 0.5 && (
+                                          <span className="text-[10px] font-black text-sky-600 tabular-nums mt-1 whitespace-nowrap">
+                                            overpaid {currencySymbol}
+                                            {formatMoney(overpaid, currencyCode)}
+                                          </span>
+                                        )}
                                       </div>
                                     </div>
                                   </div>
@@ -1959,8 +2115,10 @@ export default function TripDetail() {
 
             {/* 3.2: before/after — the raw per-pair debts vs the simplified
                 transfers, so people can see the shortcut isn't magic */}
-            {rawDebts.length > 0 && (
+            {rawDebts.length > 0 &&
+              !(payments.length > 0 && settlements.length === 0) && (
               <div className="mb-4 bg-white border-2 border-stone-100 rounded-3xl p-3 shadow-sm">
+                {payments.length === 0 && (
                 <div
                   role="tablist"
                   aria-label="payment view"
@@ -1988,7 +2146,10 @@ export default function TripDetail() {
                     </button>
                   ))}
                 </div>
-                <div className="flex items-center gap-3 px-2 pt-3 pb-1">
+                )}
+                <div
+                  className={`flex items-center gap-3 px-2 pb-1 ${payments.length === 0 ? "pt-3" : "pt-1"}`}
+                >
                   <span
                     key={settleView}
                     className={`settle-pop text-3xl font-black tabular-nums leading-none ${settleView === "after" ? "text-emerald-600" : "text-stone-800"}`}
@@ -1997,18 +2158,40 @@ export default function TripDetail() {
                   </span>
                   <div className="flex flex-col min-w-0">
                     <span className="text-xs font-black text-stone-700">
-                      {shownPaymentCount === 1 ? "payment" : "payments"}{" "}
+                      {shownPaymentCount === 1 ? "transfer" : "transfers"}{" "}
                       {settleView === "before"
                         ? "if everyone pays back per bill"
-                        : "after simplifying"}
+                        : payments.length > 0
+                          ? "left to settle"
+                          : "after simplifying"}
                     </span>
+                    {payments.length === 0 && (
                     <span className="text-[11px] font-bold text-stone-400">
                       {rawDebts.length > settlements.length
                         ? `${rawDebts.length} → ${settlements.length} · ${rawDebts.length - settlements.length} fewer transfer${rawDebts.length - settlements.length === 1 ? "" : "s"}, same totals`
                         : "already as simple as it gets"}
                     </span>
+                    )}
                   </div>
                 </div>
+                {payments.length > 0 && (
+                  <div className="px-2 pt-2 pb-1">
+                    <div className="h-2 bg-stone-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-500 rounded-full transition-[width] duration-500 ease-out"
+                        style={{ width: `${settledPct}%` }}
+                      ></div>
+                    </div>
+                    <p className="text-[11px] font-bold text-stone-400 mt-1.5">
+                      <span className="text-emerald-600 font-black">
+                        {currencySymbol}
+                        {formatMoney(paymentsTotal, currencyCode)} paid back
+                      </span>{" "}
+                      · {currencySymbol}
+                      {formatMoney(outstandingTotal, currencyCode)} to go
+                    </p>
+                  </div>
+                )}
               </div>
             )}
 
@@ -2019,12 +2202,16 @@ export default function TripDetail() {
                   ⚖️
                 </div>
                 <span className="text-emerald-800 font-extrabold text-base">
-                  everything is perfectly balanced!
+                  {payments.length > 0
+                    ? "everyone's settled up! 🎉"
+                    : "everything is perfectly balanced!"}
                 </span>
                 <p className="text-emerald-600 font-bold text-xs mt-1">
-                  {rawDebts.length > 0
-                    ? "the debts cancel each other out, so no one pays anyone."
-                    : "no one owes anyone a dime."}
+                  {payments.length > 0
+                    ? "every transfer is ticked off. add a bill later and whatever's new shows up here."
+                    : rawDebts.length > 0
+                      ? "the debts cancel each other out, so no one pays anyone."
+                      : "no one owes anyone a dime."}
                 </p>
               </div>
             ) : settleView === "before" ? (
@@ -2050,8 +2237,9 @@ export default function TripDetail() {
                         {debt.to.name}
                       </p>
                       <p className="text-[11px] font-bold text-stone-400">
-                        from {debt.billCount}{" "}
-                        {debt.billCount === 1 ? "bill" : "bills"}
+                        {debt.billCount === 0
+                          ? "refund · paid more than owed"
+                          : `from ${debt.billCount} ${debt.billCount === 1 ? "bill" : "bills"}`}
                       </p>
                     </div>
                     <span className="shrink-0 text-sm font-black text-stone-700 tabular-nums">
@@ -2067,9 +2255,17 @@ export default function TripDetail() {
                   className="absolute left-6 top-6 bottom-6 w-1 bg-stone-200 rounded-full z-0"
                   aria-hidden="true"
                 ></div>
-                {settlements.map((settlement, index) => (
+                {settlements.map((settlement, index) => {
+                  const pairKey = `${settlement.from.id}>${settlement.to.id}`;
+                  const progress = debtProgress(settlement.from.id);
+                  const hasPaidSome = progress.paidSoFar >= 0.5;
+                  // they were paid more than they're owed (a bill shrank or
+                  // went away after someone paid them) — this row is a refund
+                  const isRefund = progress.paidSoFar <= -0.5;
+                  const isPaying = payingKey === pairKey;
+                  return (
                   <div
-                    key={index}
+                    key={pairKey}
                     className={`${settlePhase === "out" ? "settle-row-out" : "settle-row-in"} relative z-10 flex flex-col`}
                     style={{
                       animationDelay: `${Math.min(index, 12) * (settlePhase === "out" ? 18 : 60)}ms`,
@@ -2112,8 +2308,164 @@ export default function TripDetail() {
                         </div>
                       </div>
                     </div>
+                    {(canEdit || hasPaidSome) && (
+                      <div className="mx-4 -mt-3 pt-5 pb-2.5 px-3 bg-white border-2 border-t-0 border-stone-100 rounded-b-3xl relative z-10">
+                        {isPaying ? (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              confirmPay(
+                                settlement.from.id,
+                                settlement.to.id,
+                                settlement.amount,
+                              );
+                            }}
+                            className="flex flex-col gap-2"
+                          >
+                            <span className="text-[11px] font-bold text-stone-500">
+                              how much did {settlement.from.name} send?
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <div className="flex-1 min-w-0 flex items-center gap-1.5 bg-stone-50 border-2 border-stone-200 focus-within:border-emerald-400 rounded-xl px-3 py-1.5">
+                                <span className="text-xs font-black text-stone-400">
+                                  {currencySymbol}
+                                </span>
+                                <input
+                                  type="text"
+                                  inputMode="decimal"
+                                  autoFocus
+                                  value={payAmount}
+                                  onChange={(e) =>
+                                    setPayAmount(
+                                      formatNumberInput(e.target.value),
+                                    )
+                                  }
+                                  aria-label={`amount ${settlement.from.name} paid ${settlement.to.name}`}
+                                  className="w-full min-w-0 bg-transparent text-sm font-black text-stone-800 tabular-nums focus:outline-none"
+                                />
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setPayingKey(null)}
+                                className="text-[11px] font-bold px-3 py-2 rounded-lg text-stone-500 hover:bg-stone-100 transition-colors"
+                              >
+                                cancel
+                              </button>
+                              <button
+                                type="submit"
+                                disabled={parseFormattedNumber(payAmount) <= 0}
+                                className="text-[11px] font-black px-3 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40 transition-colors active:scale-95"
+                              >
+                                save
+                              </button>
+                            </div>
+                          </form>
+                        ) : (
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="flex flex-col min-w-0">
+                              <span className="text-[11px] font-bold text-stone-500 truncate">
+                                {hasPaidSome
+                                  ? `${settlement.from.name} already paid ${currencySymbol}${formatMoney(progress.paidSoFar, currencyCode)} · ${progress.billsSince > 0 ? `${progress.billsSince} new ${progress.billsSince === 1 ? "bill" : "bills"} since` : "this is the rest"}`
+                                  : isRefund
+                                    ? `refund · ${settlement.from.name} was paid more than they're owed`
+                                    : canEdit
+                                      ? `did ${settlement.from.name} send it?`
+                                      : "not paid yet"}
+                              </span>
+                              {canEdit && (
+                                <button
+                                  onClick={() =>
+                                    openPay(pairKey, settlement.amount)
+                                  }
+                                  className="self-start text-[10px] font-bold text-stone-400 underline decoration-dotted underline-offset-2 hover:text-stone-600 transition-colors"
+                                >
+                                  paid a different amount?
+                                </button>
+                              )}
+                            </div>
+                            {canEdit && (
+                              <button
+                                onClick={() =>
+                                  recordPayment(tripId, {
+                                    from: settlement.from.id,
+                                    to: settlement.to.id,
+                                    amount: settlement.amount,
+                                  })
+                                }
+                                aria-label={`mark ${settlement.from.name}'s transfer to ${settlement.to.name} paid`}
+                                className="shrink-0 text-[11px] font-black px-3.5 py-2 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors active:scale-95"
+                              >
+                                ✓ mark paid
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
-                ))}
+                  );
+                })}
+              </div>
+            )}
+
+            {/* 3.5: ticked-off transfers sit right under what's left, so a
+                marked row visibly moves here instead of just vanishing */}
+            {payments.length > 0 && (
+              <div className="mt-5">
+                <div className="flex items-center justify-between px-1 mb-2">
+                  <span className="text-[11px] font-black text-stone-400 uppercase tracking-widest">
+                    paid ✓
+                  </span>
+                  <span className="text-[11px] font-bold text-stone-400 tabular-nums">
+                    {payments.length}
+                  </span>
+                </div>
+                <div className="bg-stone-50 border-2 border-stone-100 rounded-3xl divide-y divide-stone-100 overflow-hidden">
+                  {payments.map((p) => {
+                    const bill = p.expenseId
+                      ? trip.expenses.find((e) => e.id === p.expenseId)
+                      : undefined;
+                    return (
+                      <div
+                        key={p.id}
+                        className={`flex items-center gap-3 px-4 py-3 ${freshPaymentIds.has(p.id) ? "settle-row-in" : ""}`}
+                      >
+                        <div
+                          className="shrink-0 w-7 h-7 rounded-full bg-emerald-500 text-white flex items-center justify-center text-xs font-black"
+                          aria-hidden="true"
+                        >
+                          ✓
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <p className="text-sm font-extrabold text-stone-600 truncate">
+                            {getMemberName(p.from)}{" "}
+                            <span className="text-stone-400 font-bold">
+                              paid
+                            </span>{" "}
+                            {getMemberName(p.to)}
+                          </p>
+                          <p className="text-[11px] font-bold text-stone-400 truncate">
+                            {timeAgo(p.paidAt)}
+                            {bill ? ` · for ${bill.title}` : ""}
+                          </p>
+                        </div>
+                        <span className="shrink-0 text-sm font-black text-emerald-600 tabular-nums">
+                          {currencySymbol}
+                          {formatMoney(p.amount, currencyCode)}
+                        </span>
+                        {canEdit && (
+                          <button
+                            onClick={() => deletePayment(tripId, p.id)}
+                            aria-label={`undo ${getMemberName(p.from)}'s payment to ${getMemberName(p.to)}`}
+                            className="shrink-0 text-[11px] font-bold px-2 py-1 rounded-lg text-stone-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                          >
+                            undo
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
 
@@ -2486,7 +2838,7 @@ export default function TripDetail() {
                                     <div className="flex items-baseline justify-between mb-2.5 px-1">
                                       <div className="flex items-baseline gap-2">
                                         <span className="text-[10px] font-black text-emerald-700 uppercase tracking-widest">
-                                          💳 paid upfront
+                                          💳 paid so far
                                         </span>
                                         <span className="text-[10px] font-black text-stone-300 tabular-nums">
                                           {details.paidItems.length}

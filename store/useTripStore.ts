@@ -1,9 +1,10 @@
 import { create } from "zustand";
 import { supabase } from "@/lib/supabase";
-import { Trip, Expense, Member, ExpenseItem, Profile } from "@/lib/types";
+import { Trip, Expense, Member, ExpenseItem, Profile, Payment } from "@/lib/types";
 import { MergeExpensePayload } from "@/lib/merge";
 import { sanitizeNickname } from "@/lib/nickname";
 import { User } from "@supabase/supabase-js";
+import { v4 as uuidv4 } from "uuid";
 
 interface SupabaseExpenseRow {
   id: string;
@@ -38,6 +39,24 @@ interface SupabaseTripRow {
   // home list only: just the bill amounts, summed into the row total
   expenses?: { total_amount: number }[];
 }
+
+interface SupabasePaymentRow {
+  id: string;
+  from_member: string;
+  to_member: string;
+  amount: number | string;
+  expense_id: string | null;
+  paid_at: string;
+}
+
+const mapPayment = (p: SupabasePaymentRow): Payment => ({
+  id: p.id,
+  from: p.from_member,
+  to: p.to_member,
+  amount: Number(p.amount),
+  expenseId: p.expense_id,
+  paidAt: p.paid_at,
+});
 
 const mapExpense = (exp: SupabaseExpenseRow): Expense => ({
   id: exp.id,
@@ -95,11 +114,23 @@ interface TripStore {
     expense: Expense,
   ) => Promise<void>;
   deleteExpense: (tripId: string, expenseId: string) => Promise<void>;
-  toggleExpenseSettled: (
+  // 3.5 payments. marking a bill share records a payment tagged with that
+  // bill for whatever is still unpaid; unmarking removes its payments.
+  markSharePaid: (
     tripId: string,
     expenseId: string,
     memberId: string,
   ) => Promise<void>;
+  unmarkSharePaid: (
+    tripId: string,
+    expenseId: string,
+    memberId: string,
+  ) => Promise<void>;
+  recordPayment: (
+    tripId: string,
+    payment: { from: string; to: string; amount: number },
+  ) => Promise<void>;
+  deletePayment: (tripId: string, paymentId: string) => Promise<void>;
 
   subscribeToTrip: (tripId: string) => () => void;
   toggleCollaborative: (
@@ -274,7 +305,7 @@ export const useTripStore = create<TripStore>((set, get) => ({
   fetchTrip: async (tripId: string) => {
     set({ isLoading: true });
 
-    const [tripRes, membersRes, expensesRes] = await Promise.all([
+    const [tripRes, membersRes, expensesRes, paymentsRes] = await Promise.all([
       supabase.from("trips").select("*").eq("id", tripId).single(),
       supabase.from("members").select("*").eq("trip_id", tripId),
       supabase
@@ -282,6 +313,11 @@ export const useTripStore = create<TripStore>((set, get) => ({
         .select("*")
         .eq("trip_id", tripId)
         .order("expense_date", { ascending: false }),
+      supabase
+        .from("trip_payments")
+        .select("id, from_member, to_member, amount, expense_id, paid_at")
+        .eq("trip_id", tripId)
+        .order("paid_at", { ascending: false }),
     ]);
 
     if (tripRes.error || !tripRes.data) {
@@ -309,6 +345,7 @@ export const useTripStore = create<TripStore>((set, get) => ({
       is_kept: tripRes.data.is_kept ?? false,
       members: membersRes.data || [],
       expenses: (expensesRes.data || []).map(mapExpense),
+      payments: (paymentsRes.data || []).map(mapPayment),
       is_collaborative: tripRes.data.is_collaborative || false,
     };
 
@@ -554,51 +591,184 @@ export const useTripStore = create<TripStore>((set, get) => ({
     set({ isSyncing: false });
   },
 
-  toggleExpenseSettled: async (tripId, expenseId, memberId) => {
-    set({ isSyncing: true });
-
-    const state = get();
-    const trip = state.trips.find((t) => t.id === tripId);
+  markSharePaid: async (tripId, expenseId, memberId) => {
+    const trip = get().trips.find((t) => t.id === tripId);
     const expense = trip?.expenses.find((e) => e.id === expenseId);
+    if (!trip || !expense) return;
 
-    if (!expense) {
-      set({ isSyncing: false });
+    const payerIds = Object.keys(expense.paidBy);
+    if (payerIds.length !== 1 || payerIds[0] === memberId) {
+      console.warn("markSharePaid: needs a single payer other than the member", {
+        expenseId,
+      });
       return;
     }
 
-    const payerCount = Object.keys(expense.paidBy).length;
-    if (payerCount > 1) {
-      console.warn(
-        "toggleExpenseSettled: refusing to toggle on multi-payer expense",
-        { expenseId },
-      );
-      set({ isSyncing: false });
-      return;
-    }
+    const owed = expense.owedBy[memberId] || 0;
+    const alreadyPaid = (trip.payments || [])
+      .filter((p) => p.expenseId === expenseId && p.from === memberId)
+      .reduce((sum, p) => sum + p.amount, 0);
+    const amount = Math.round((owed - alreadyPaid) * 100) / 100;
+    if (amount <= 0) return;
 
-    const updatedShares = {
-      ...expense.settledShares,
-      [memberId]: !(expense.settledShares?.[memberId] || false),
+    set({ isSyncing: true });
+    const payment: Payment = {
+      id: uuidv4(),
+      from: memberId,
+      to: payerIds[0],
+      amount,
+      expenseId,
+      paidAt: new Date().toISOString(),
     };
-
+    // the legacy flag is kept in step so builds before 3.5 still agree
+    const updatedShares = { ...expense.settledShares, [memberId]: true };
     set((state) => ({
-      trips: state.trips.map((t) => {
-        if (t.id === tripId) {
-          return {
-            ...t,
-            expenses: t.expenses.map((e) =>
-              e.id === expenseId ? { ...e, settledShares: updatedShares } : e,
-            ),
-          };
-        }
-        return t;
-      }),
+      trips: state.trips.map((t) =>
+        t.id === tripId
+          ? {
+              ...t,
+              payments: [payment, ...(t.payments || [])],
+              expenses: t.expenses.map((e) =>
+                e.id === expenseId ? { ...e, settledShares: updatedShares } : e,
+              ),
+            }
+          : t,
+      ),
     }));
 
+    const { user } = get();
+    await supabase.from("trip_payments").insert({
+      id: payment.id,
+      trip_id: tripId,
+      from_member: payment.from,
+      to_member: payment.to,
+      amount: payment.amount,
+      expense_id: expenseId,
+      paid_at: payment.paidAt,
+      created_by: user?.id ?? null,
+    });
     await supabase
       .from("expenses")
       .update({ settled_shares: updatedShares })
       .eq("id", expenseId);
+    set({ isSyncing: false });
+  },
+
+  unmarkSharePaid: async (tripId, expenseId, memberId) => {
+    const trip = get().trips.find((t) => t.id === tripId);
+    const expense = trip?.expenses.find((e) => e.id === expenseId);
+    if (!trip || !expense) return;
+
+    set({ isSyncing: true });
+    const updatedShares = { ...expense.settledShares, [memberId]: false };
+    set((state) => ({
+      trips: state.trips.map((t) =>
+        t.id === tripId
+          ? {
+              ...t,
+              payments: (t.payments || []).filter(
+                (p) => !(p.expenseId === expenseId && p.from === memberId),
+              ),
+              expenses: t.expenses.map((e) =>
+                e.id === expenseId ? { ...e, settledShares: updatedShares } : e,
+              ),
+            }
+          : t,
+      ),
+    }));
+
+    await supabase
+      .from("trip_payments")
+      .delete()
+      .eq("expense_id", expenseId)
+      .eq("from_member", memberId);
+    await supabase
+      .from("expenses")
+      .update({ settled_shares: updatedShares })
+      .eq("id", expenseId);
+    set({ isSyncing: false });
+  },
+
+  recordPayment: async (tripId, { from, to, amount }) => {
+    const rounded = Math.round(amount * 100) / 100;
+    if (rounded <= 0 || from === to) return;
+
+    set({ isSyncing: true });
+    const payment: Payment = {
+      id: uuidv4(),
+      from,
+      to,
+      amount: rounded,
+      expenseId: null,
+      paidAt: new Date().toISOString(),
+    };
+    set((state) => ({
+      trips: state.trips.map((t) =>
+        t.id === tripId
+          ? { ...t, payments: [payment, ...(t.payments || [])] }
+          : t,
+      ),
+    }));
+
+    const { user } = get();
+    await supabase.from("trip_payments").insert({
+      id: payment.id,
+      trip_id: tripId,
+      from_member: from,
+      to_member: to,
+      amount: payment.amount,
+      paid_at: payment.paidAt,
+      created_by: user?.id ?? null,
+    });
+    set({ isSyncing: false });
+  },
+
+  deletePayment: async (tripId, paymentId) => {
+    const trip = get().trips.find((t) => t.id === tripId);
+    const payment = trip?.payments?.find((p) => p.id === paymentId);
+
+    // undoing a bill's last payment for that member clears its legacy flag
+    // too, or pre-3.5 builds (and a backfill re-run) would still call it paid
+    const expense = payment?.expenseId
+      ? trip?.expenses.find((e) => e.id === payment.expenseId)
+      : undefined;
+    const clearsFlag =
+      !!expense &&
+      !trip?.payments?.some(
+        (p) =>
+          p.id !== paymentId &&
+          p.expenseId === expense.id &&
+          p.from === payment!.from,
+      );
+    const updatedShares = clearsFlag
+      ? { ...expense!.settledShares, [payment!.from]: false }
+      : undefined;
+
+    set({ isSyncing: true });
+    set((state) => ({
+      trips: state.trips.map((t) =>
+        t.id === tripId
+          ? {
+              ...t,
+              payments: (t.payments || []).filter((p) => p.id !== paymentId),
+              expenses: updatedShares
+                ? t.expenses.map((e) =>
+                    e.id === expense!.id
+                      ? { ...e, settledShares: updatedShares }
+                      : e,
+                  )
+                : t.expenses,
+            }
+          : t,
+      ),
+    }));
+    await supabase.from("trip_payments").delete().eq("id", paymentId);
+    if (updatedShares) {
+      await supabase
+        .from("expenses")
+        .update({ settled_shares: updatedShares })
+        .eq("id", expense!.id);
+    }
     set({ isSyncing: false });
   },
 
@@ -623,6 +793,18 @@ export const useTripStore = create<TripStore>((set, get) => ({
           event: "*",
           schema: "public",
           table: "members",
+          filter: `trip_id=eq.${tripId}`,
+        },
+        () => {
+          get().fetchTrip(tripId);
+        },
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "trip_payments",
           filter: `trip_id=eq.${tripId}`,
         },
         () => {

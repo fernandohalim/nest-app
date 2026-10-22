@@ -50,6 +50,21 @@ export interface Trip {
   // home list only: sum of the trip's bills, fetched without the full
   // expenses (which stay [] there). trip pages sum `expenses` instead.
   totalSpent?: number;
+  // 3.5: money that already moved between members. trip pages only (the
+  // home list leaves it undefined).
+  payments?: Payment[];
+}
+
+// 3.5: a recorded transfer. shifts balances like a tiny bill: `from` gets
+// credit, `to` gets debit. expenseId is set when it came from marking one
+// bill's share paid (that bill then shows paid vs its current share).
+export interface Payment {
+  id: string;
+  from: string;
+  to: string;
+  amount: number;
+  expenseId?: string | null;
+  paidAt: string;
 }
 
 export interface Release {
