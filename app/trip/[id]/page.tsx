@@ -17,6 +17,7 @@ import {
   isWeightedSplit,
 } from "@/lib/split";
 import { Expense, ExpenseItem } from "@/lib/types";
+import { getScanErrorMessage } from "@/lib/scan-error";
 import { supabase } from "@/lib/supabase";
 import CustomSelect from "@/components/custom-select";
 import CameraScanner from "@/components/camera-scanner";
@@ -477,7 +478,7 @@ export default function TripDetail() {
         body: { imageBase64: base64Data, mimeType: file.type, clientLocalTime },
       });
 
-      if (error || data?.error) throw new Error("failed to scan");
+      if (error) throw error;
 
       // 🔥 L5: validate before consuming
       if (!isValidScanResponse(data)) {
@@ -515,12 +516,9 @@ export default function TripDetail() {
       setAutoCategoryId(data.category ? scannedExpense.id : null);
       setEditingExpense(scannedExpense);
       setIsAddingExpense(true);
-    } catch {
-      showAlert(
-        "couldn't read that receipt, try another one!",
-        "scan failed ❌",
-        "error",
-      );
+    } catch (err) {
+      const { title, message } = await getScanErrorMessage(err);
+      showAlert(message, title, "error");
     } finally {
       setScanStage("idle");
     }

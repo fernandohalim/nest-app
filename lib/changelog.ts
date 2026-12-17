@@ -2,6 +2,18 @@ import { Release } from "./types";
 
 export const releases: Release[] = [
   {
+    version: "3.5.1",
+    date: "dec 17, 2026",
+    title: "scan, don't scram 🧾",
+    badge: "patch",
+    badgeColor: "bg-teal-100 text-teal-700 border-teal-200",
+    features: [
+      "refined receipt scanning to fail a lot less — when one ai model is busy, nest now quietly tries another.",
+      "refined scan errors to say what actually went wrong: scanner's busy, out of scans for today, no connection, or a photo we couldn't read.",
+      "fixed scans sometimes taking the cash you handed over as the bill's total.",
+    ],
+  },
+  {
     version: "3.5",
     date: "oct 22, 2026",
     title: "paid is paid 💸",

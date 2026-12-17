@@ -6,6 +6,7 @@ import { useTripStore } from "@/store/useTripStore";
 import { useAlertStore } from "@/store/useAlertStore";
 import { v4 as uuidv4 } from "uuid";
 import { Expense, ExpenseItem, Member } from "@/lib/types";
+import { getScanErrorMessage } from "@/lib/scan-error";
 import { supabase } from "@/lib/supabase";
 import { User } from "@supabase/supabase-js";
 import ExpenseForm from "@/components/expense-form";
@@ -383,7 +384,7 @@ function QuickSplitContent() {
         body: { imageBase64: base64Data, mimeType: file.type, clientLocalTime },
       });
 
-      if (error || data?.error) throw new Error("failed to scan");
+      if (error) throw error;
 
       // 🔥 L5: validate the Gemini response shape before trusting it
       if (!isValidScanResponse(data)) {
@@ -420,12 +421,9 @@ function QuickSplitContent() {
 
       setAutoCategoryId(data.category ? scannedExpense.id : null);
       setEditingExpense(scannedExpense);
-    } catch {
-      showAlert(
-        "couldn't read that receipt, try another one!",
-        "scan failed ❌",
-        "error",
-      );
+    } catch (err) {
+      const { title, message } = await getScanErrorMessage(err);
+      showAlert(message, title, "error");
     } finally {
       setScanStage("idle");
     }
